@@ -204,10 +204,10 @@ public class LambdaTestServer : IDisposable
 
         var app = builder.Build();
 
-        _handler.Logger = app.Services.GetRequiredService<ILogger<RuntimeHandler>>();
-
         try
         {
+            _handler.Logger = app.Services.GetRequiredService<ILogger<RuntimeHandler>>();
+
             Configure(app);
 
             await app.StartAsync(cancellationToken).ConfigureAwait(false);

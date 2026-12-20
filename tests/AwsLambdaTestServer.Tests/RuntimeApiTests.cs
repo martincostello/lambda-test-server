@@ -326,6 +326,28 @@ public class RuntimeApiTests
         context.Response.TryRead(out _).ShouldBeFalse();
     }
 
+    [Fact]
+    public async Task StartAsync_Disposes_Of_Application_If_Logger_Cannot_Be_Created()
+    {
+        // Arrange
+        using var logs = new CapturingLoggerProvider()
+        {
+            ThrowForCategory = "MartinCostello.Testing.AwsLambdaTestServer.RuntimeHandler",
+        };
+
+        // Register the provider with a factory so that the service provider owns it and disposes of it
+        using var server = new LambdaTestServer(
+            (services) => services.AddSingleton<ILoggerProvider>((_) => logs));
+
+        // Act
+        await Should.ThrowAsync<InvalidOperationException>(
+            () => server.StartAsync(TestContext.Current.CancellationToken));
+
+        // Assert
+        server.IsStarted.ShouldBeFalse();
+        logs.IsDisposed.ShouldBeTrue();
+    }
+
     private static async Task<LambdaTestResponse> InvokeAsync(LambdaTestServer server, HttpContent content, bool successful)
     {
         var cancellationToken = TestContext.Current.CancellationToken;
@@ -374,12 +396,18 @@ public class RuntimeApiTests
     {
         private readonly ConcurrentQueue<(string Category, LogLevel Level, string Message)> _entries = new();
 
-        public ILogger CreateLogger(string categoryName) => new CapturingLogger(categoryName, _entries);
+        public bool IsDisposed { get; private set; }
 
-        public void Dispose()
+        public string? ThrowForCategory { get; set; }
+
+        public ILogger CreateLogger(string categoryName)
         {
-            // Nothing to dispose of
+            return categoryName == ThrowForCategory
+                ? throw new InvalidOperationException($"Cannot create logger for {categoryName}.")
+                : new CapturingLogger(categoryName, _entries);
         }
+
+        public void Dispose() => IsDisposed = true;
 
         public IReadOnlyList<(LogLevel Level, string Message)> EntriesFor(string categoryName)
             => [.. _entries.Where((p) => p.Category == categoryName).Select((p) => (p.Level, p.Message))];
