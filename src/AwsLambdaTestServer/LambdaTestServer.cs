@@ -204,6 +204,8 @@ public class LambdaTestServer : IDisposable
 
         var app = builder.Build();
 
+        _handler.Logger = app.Services.GetRequiredService<ILogger<RuntimeHandler>>();
+
         try
         {
             Configure(app);

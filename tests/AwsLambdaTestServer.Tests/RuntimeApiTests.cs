@@ -1,7 +1,10 @@
 // Copyright (c) Martin Costello, 2019. All rights reserved.
 // Licensed under the Apache 2.0 license. See the LICENSE file in the project root for full license information.
 
+using System.Collections.Concurrent;
 using System.Net;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace MartinCostello.Testing.AwsLambdaTestServer;
 
@@ -172,6 +175,117 @@ public class RuntimeApiTests
         actual.ShouldBe(await reader.ReadToEndAsync(TestContext.Current.CancellationToken));
     }
 
+    [Theory]
+    [InlineData(true, LogLevel.Information, "Invoked Lambda function with ARN my-function-arn for request Id my-request-id: {\"foo\":\"bar\"}.")]
+    [InlineData(false, LogLevel.Error, "Error invoking Lambda function with ARN my-function-arn for request Id my-request-id: {\"foo\":\"bar\"}")]
+    public async Task Invocations_Are_Logged(bool successful, LogLevel expectedLevel, string expectedMessage)
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        using var logs = new CapturingLoggerProvider();
+
+        var options = new LambdaTestServerOptions()
+        {
+            Configure = (services) => services.AddLogging((builder) => builder.AddProvider(logs)),
+            FunctionArn = "my-function-arn",
+        };
+
+        using var server = new LambdaTestServer(options);
+        await server.StartAsync(cancellationToken);
+
+        var context = await server.EnqueueAsync(new LambdaTestRequest("{}"u8.ToArray(), "my-request-id"));
+
+        using var client = server.CreateClient();
+
+        // Act
+        using (var next = await client.GetAsync("/2018-06-01/runtime/invocation/next", cancellationToken))
+        {
+            next.StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+
+        using var content = new StringContent("""{"foo":"bar"}""");
+        string requestUri = $"/2018-06-01/runtime/invocation/my-request-id/{(successful ? "response" : "error")}";
+
+        using (var response = await client.PostAsync(requestUri, content, cancellationToken))
+        {
+            response.StatusCode.ShouldBe(HttpStatusCode.NoContent);
+        }
+
+        // Assert
+        context.Response.TryRead(out _).ShouldBeTrue();
+
+        var actual = logs.EntriesFor("MartinCostello.Testing.AwsLambdaTestServer.RuntimeHandler");
+
+        actual.Count.ShouldBe(4);
+
+        actual[0].ShouldBe((LogLevel.Information, "Waiting for new request for Lambda function with ARN my-function-arn."));
+
+        actual[1].Level.ShouldBe(LogLevel.Information);
+        actual[1].Message.ShouldMatch("^Invoking Lambda function with ARN my-function-arn for request Id my-request-id and trace Id Root=1-[0-9a-f]{8}-[0-9a-f]{24}\\.$");
+
+        actual[2].ShouldBe((expectedLevel, expectedMessage));
+
+        actual[3].Level.ShouldBe(LogLevel.Information);
+        actual[3].Message.ShouldMatch("^Completed processing AWS request Id my-request-id for Lambda function with ARN my-function-arn in [0-9]+ milliseconds\\.$");
+    }
+
+    [Fact]
+    public async Task Initialization_Errors_Are_Logged()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        using var logs = new CapturingLoggerProvider();
+
+        var options = new LambdaTestServerOptions()
+        {
+            Configure = (services) => services.AddLogging((builder) => builder.AddProvider(logs)),
+            FunctionArn = "my-function-arn",
+        };
+
+        using var server = new LambdaTestServer(options);
+        await server.StartAsync(cancellationToken);
+
+        using var client = server.CreateClient();
+        using var content = new StringContent("Something went wrong");
+
+        // Act
+        using (var response = await client.PostAsync("/2018-06-01/runtime/init/error", content, cancellationToken))
+        {
+            response.StatusCode.ShouldBe(HttpStatusCode.NoContent);
+        }
+
+        // Assert
+        var actual = logs.EntriesFor("MartinCostello.Testing.AwsLambdaTestServer.RuntimeHandler");
+
+        actual.ShouldBe([(LogLevel.Error, "Error initializing Lambda function with ARN my-function-arn: Something went wrong")]);
+    }
+
+    [Fact]
+    public async Task Invocations_Are_Not_Logged_If_Logging_Is_Disabled()
+    {
+        // Arrange
+        using var logs = new CapturingLoggerProvider();
+
+        var options = new LambdaTestServerOptions()
+        {
+            Configure = (services) => services.AddLogging((builder) => builder.AddProvider(logs).SetMinimumLevel(LogLevel.None)),
+        };
+
+        using var server = new LambdaTestServer(options);
+        await server.StartAsync(TestContext.Current.CancellationToken);
+
+        using var content = new StringContent("{}");
+
+        // Act
+        var actual = await InvokeAsync(server, content, successful: true);
+
+        // Assert
+        actual.IsSuccessful.ShouldBeTrue();
+        logs.EntriesFor("MartinCostello.Testing.AwsLambdaTestServer.RuntimeHandler").ShouldBeEmpty();
+    }
+
     private static async Task<LambdaTestResponse> InvokeAsync(LambdaTestServer server, HttpContent content, bool successful)
     {
         var cancellationToken = TestContext.Current.CancellationToken;
@@ -213,6 +327,34 @@ public class RuntimeApiTests
         {
             length = 0;
             return false;
+        }
+    }
+
+    private sealed class CapturingLoggerProvider : ILoggerProvider
+    {
+        private readonly ConcurrentQueue<(string Category, LogLevel Level, string Message)> _entries = new();
+
+        public ILogger CreateLogger(string categoryName) => new CapturingLogger(categoryName, _entries);
+
+        public void Dispose()
+        {
+            // Nothing to dispose of
+        }
+
+        public IReadOnlyList<(LogLevel Level, string Message)> EntriesFor(string categoryName)
+            => [.. _entries.Where((p) => p.Category == categoryName).Select((p) => (p.Level, p.Message))];
+
+        private sealed class CapturingLogger(
+            string categoryName,
+            ConcurrentQueue<(string Category, LogLevel Level, string Message)> entries) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => logLevel is not LogLevel.None;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+                => entries.Enqueue((categoryName, logLevel, formatter(state, exception)));
         }
     }
 }

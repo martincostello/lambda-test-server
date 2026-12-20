@@ -127,9 +127,12 @@ internal sealed class RuntimeHandler : IDisposable
     /// </returns>
     internal async Task HandleNextAsync(HttpContext httpContext)
     {
-        Logger?.LogInformation(
-            "Waiting for new request for Lambda function with ARN {FunctionArn}.",
-            _options.FunctionArn);
+        if (Logger?.IsEnabled(LogLevel.Information) is true)
+        {
+            Logger.LogInformation(
+                "Waiting for new request for Lambda function with ARN {FunctionArn}.",
+                _options.FunctionArn);
+        }
 
         LambdaTestRequest request;
 
@@ -143,10 +146,13 @@ internal sealed class RuntimeHandler : IDisposable
         }
         catch (Exception ex) when (ex is OperationCanceledException or ChannelClosedException)
         {
-            Logger?.LogInformation(
-                ex,
-                "Stopped listening for additional requests for Lambda function with ARN {FunctionArn}.",
-                _options.FunctionArn);
+            if (Logger?.IsEnabled(LogLevel.Information) is true)
+            {
+                Logger.LogInformation(
+                    ex,
+                    "Stopped listening for additional requests for Lambda function with ARN {FunctionArn}.",
+                    _options.FunctionArn);
+            }
 
             // Throw back into LambdaBootstrap, which will then stop processing.
             // See https://github.com/aws/aws-lambda-dotnet/pull/540 for details of the change.
@@ -156,11 +162,14 @@ internal sealed class RuntimeHandler : IDisposable
         // Write the response for the Lambda runtime to pass to the function to invoke
         string traceId = GenerateTraceId();
 
-        Logger?.LogInformation(
-            "Invoking Lambda function with ARN {FunctionArn} for request Id {AwsRequestId} and trace Id {AwsTraceId}.",
-            _options.FunctionArn,
-            request.AwsRequestId,
-            traceId);
+        if (Logger?.IsEnabled(LogLevel.Information) is true)
+        {
+            Logger.LogInformation(
+                "Invoking Lambda function with ARN {FunctionArn} for request Id {AwsRequestId} and trace Id {AwsTraceId}.",
+                _options.FunctionArn,
+                request.AwsRequestId,
+                traceId);
+        }
 
         // These headers are required, as otherwise an exception is thrown
         httpContext.Response.Headers["Lambda-Runtime-Aws-Request-Id"] = request.AwsRequestId;
@@ -205,11 +214,14 @@ internal sealed class RuntimeHandler : IDisposable
 
         byte[] content = await ReadContentAsync(httpContext, httpContext.RequestAborted).ConfigureAwait(false);
 
-        Logger?.LogInformation(
-            "Invoked Lambda function with ARN {FunctionArn} for request Id {AwsRequestId}: {ResponseContent}.",
-            _options.FunctionArn,
-            awsRequestId,
-            ToString(content));
+        if (Logger?.IsEnabled(LogLevel.Information) is true)
+        {
+            Logger.LogInformation(
+                "Invoked Lambda function with ARN {FunctionArn} for request Id {AwsRequestId}: {ResponseContent}.",
+                _options.FunctionArn,
+                awsRequestId,
+                ToString(content));
+        }
 
         CompleteRequestChannel(
             awsRequestId!,
@@ -234,11 +246,14 @@ internal sealed class RuntimeHandler : IDisposable
 
         byte[] content = await ReadContentAsync(httpContext, httpContext.RequestAborted).ConfigureAwait(false);
 
-        Logger?.LogError(
-            "Error invoking Lambda function with ARN {FunctionArn} for request Id {AwsRequestId}: {ErrorContent}",
-            _options.FunctionArn,
-            awsRequestId,
-            ToString(content));
+        if (Logger?.IsEnabled(LogLevel.Error) is true)
+        {
+            Logger.LogError(
+                "Error invoking Lambda function with ARN {FunctionArn} for request Id {AwsRequestId}: {ErrorContent}",
+                _options.FunctionArn,
+                awsRequestId,
+                ToString(content));
+        }
 
         CompleteRequestChannel(
             awsRequestId!,
@@ -261,10 +276,13 @@ internal sealed class RuntimeHandler : IDisposable
     {
         byte[] content = await ReadContentAsync(httpContext, httpContext.RequestAborted).ConfigureAwait(false);
 
-        Logger?.LogError(
-            "Error initializing Lambda function with ARN {FunctionArn}: {ErrorContent}",
-            _options.FunctionArn,
-            ToString(content));
+        if (Logger?.IsEnabled(LogLevel.Error) is true)
+        {
+            Logger.LogError(
+                "Error initializing Lambda function with ARN {FunctionArn}: {ErrorContent}",
+                _options.FunctionArn,
+                ToString(content));
+        }
 
         httpContext.Response.StatusCode = StatusCodes.Status204NoContent;
     }
@@ -366,11 +384,14 @@ internal sealed class RuntimeHandler : IDisposable
 
         context.DurationTimer!.Stop();
 
-        Logger?.LogInformation(
-            "Completed processing AWS request Id {AwsRequestId} for Lambda function with ARN {FunctionArn} in {FunctionDuration} milliseconds.",
-            awsRequestId,
-            _options.FunctionArn,
-            context.DurationTimer.ElapsedMilliseconds);
+        if (Logger?.IsEnabled(LogLevel.Information) is true)
+        {
+            Logger.LogInformation(
+                "Completed processing AWS request Id {AwsRequestId} for Lambda function with ARN {FunctionArn} in {FunctionDuration} milliseconds.",
+                awsRequestId,
+                _options.FunctionArn,
+                context.DurationTimer.ElapsedMilliseconds);
+        }
 
         // Make the response available to read by the enqueuer. If we got as far as having
         // content to write (i.e. the handler completed), then always complete the channel.
