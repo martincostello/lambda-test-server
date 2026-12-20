@@ -1,13 +1,16 @@
 ﻿// Copyright (c) Martin Costello, 2019. All rights reserved.
 // Licensed under the Apache 2.0 license. See the LICENSE file in the project root for full license information.
 
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Mime;
 using System.Security.Cryptography;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MartinCostello.Testing.AwsLambdaTestServer;
 
@@ -71,7 +74,7 @@ internal sealed class RuntimeHandler : IDisposable
     /// <summary>
     /// Gets or sets the logger to use.
     /// </summary>
-    internal ILogger? Logger { get; set; }
+    internal ILogger Logger { get; set; } = NullLogger.Instance;
 
     /// <summary>
     /// Gets an optional delegate to invoke when an invocation has completed being handled.
@@ -126,9 +129,12 @@ internal sealed class RuntimeHandler : IDisposable
     /// </returns>
     internal async Task HandleNextAsync(HttpContext httpContext)
     {
-        Logger?.LogInformation(
-            "Waiting for new request for Lambda function with ARN {FunctionArn}.",
-            _options.FunctionArn);
+        if (Logger.IsEnabled(LogLevel.Information))
+        {
+            Logger.LogInformation(
+                "Waiting for new request for Lambda function with ARN {FunctionArn}.",
+                _options.FunctionArn);
+        }
 
         LambdaTestRequest request;
 
@@ -142,10 +148,13 @@ internal sealed class RuntimeHandler : IDisposable
         }
         catch (Exception ex) when (ex is OperationCanceledException or ChannelClosedException)
         {
-            Logger?.LogInformation(
-                ex,
-                "Stopped listening for additional requests for Lambda function with ARN {FunctionArn}.",
-                _options.FunctionArn);
+            if (Logger.IsEnabled(LogLevel.Information))
+            {
+                Logger.LogInformation(
+                    ex,
+                    "Stopped listening for additional requests for Lambda function with ARN {FunctionArn}.",
+                    _options.FunctionArn);
+            }
 
             // Throw back into LambdaBootstrap, which will then stop processing.
             // See https://github.com/aws/aws-lambda-dotnet/pull/540 for details of the change.
@@ -155,11 +164,14 @@ internal sealed class RuntimeHandler : IDisposable
         // Write the response for the Lambda runtime to pass to the function to invoke
         string traceId = GenerateTraceId();
 
-        Logger?.LogInformation(
-            "Invoking Lambda function with ARN {FunctionArn} for request Id {AwsRequestId} and trace Id {AwsTraceId}.",
-            _options.FunctionArn,
-            request.AwsRequestId,
-            traceId);
+        if (Logger.IsEnabled(LogLevel.Information))
+        {
+            Logger.LogInformation(
+                "Invoking Lambda function with ARN {FunctionArn} for request Id {AwsRequestId} and trace Id {AwsTraceId}.",
+                _options.FunctionArn,
+                request.AwsRequestId,
+                traceId);
+        }
 
         // These headers are required, as otherwise an exception is thrown
         httpContext.Response.Headers["Lambda-Runtime-Aws-Request-Id"] = request.AwsRequestId;
@@ -181,9 +193,9 @@ internal sealed class RuntimeHandler : IDisposable
         var deadline = DateTimeOffset.UtcNow.Add(_options.FunctionTimeout).ToUnixTimeMilliseconds();
 
         // Record the current time for the response to have the duration measured
-        _responses[request.AwsRequestId].DurationTimer = Stopwatch.StartNew();
+        _responses[request.AwsRequestId].StartTimestamp = Stopwatch.GetTimestamp();
 
-        httpContext.Response.Headers["Lambda-Runtime-Deadline-Ms"] = deadline.ToString("F0", CultureInfo.InvariantCulture);
+        httpContext.Response.Headers["Lambda-Runtime-Deadline-Ms"] = deadline.ToString(CultureInfo.InvariantCulture);
 
         httpContext.Response.ContentType = MediaTypeNames.Application.Json;
         httpContext.Response.StatusCode = StatusCodes.Status200OK;
@@ -204,16 +216,19 @@ internal sealed class RuntimeHandler : IDisposable
 
         byte[] content = await ReadContentAsync(httpContext, httpContext.RequestAborted).ConfigureAwait(false);
 
-        Logger?.LogInformation(
-            "Invoked Lambda function with ARN {FunctionArn} for request Id {AwsRequestId}: {ResponseContent}.",
-            _options.FunctionArn,
-            awsRequestId,
-            ToString(content));
+        if (Logger.IsEnabled(LogLevel.Information))
+        {
+            Logger.LogInformation(
+                "Invoked Lambda function with ARN {FunctionArn} for request Id {AwsRequestId}: {ResponseContent}.",
+                _options.FunctionArn,
+                awsRequestId,
+                ToString(content));
+        }
 
-        await CompleteRequestChannelAsync(
+        CompleteRequestChannel(
             awsRequestId!,
             content,
-            isSuccessful: true).ConfigureAwait(false);
+            isSuccessful: true);
 
         httpContext.Response.StatusCode = StatusCodes.Status204NoContent;
 
@@ -233,16 +248,19 @@ internal sealed class RuntimeHandler : IDisposable
 
         byte[] content = await ReadContentAsync(httpContext, httpContext.RequestAborted).ConfigureAwait(false);
 
-        Logger?.LogError(
-            "Error invoking Lambda function with ARN {FunctionArn} for request Id {AwsRequestId}: {ErrorContent}",
-            _options.FunctionArn,
-            awsRequestId,
-            ToString(content));
+        if (Logger.IsEnabled(LogLevel.Error))
+        {
+            Logger.LogError(
+                "Error invoking Lambda function with ARN {FunctionArn} for request Id {AwsRequestId}: {ErrorContent}",
+                _options.FunctionArn,
+                awsRequestId,
+                ToString(content));
+        }
 
-        await CompleteRequestChannelAsync(
+        CompleteRequestChannel(
             awsRequestId!,
             content,
-            isSuccessful: false).ConfigureAwait(false);
+            isSuccessful: false);
 
         httpContext.Response.StatusCode = StatusCodes.Status204NoContent;
 
@@ -260,10 +278,13 @@ internal sealed class RuntimeHandler : IDisposable
     {
         byte[] content = await ReadContentAsync(httpContext, httpContext.RequestAborted).ConfigureAwait(false);
 
-        Logger?.LogError(
-            "Error initializing Lambda function with ARN {FunctionArn}: {ErrorContent}",
-            _options.FunctionArn,
-            ToString(content));
+        if (Logger.IsEnabled(LogLevel.Error))
+        {
+            Logger.LogError(
+                "Error initializing Lambda function with ARN {FunctionArn}: {ErrorContent}",
+                _options.FunctionArn,
+                ToString(content));
+        }
 
         httpContext.Response.StatusCode = StatusCodes.Status204NoContent;
     }
@@ -279,17 +300,17 @@ internal sealed class RuntimeHandler : IDisposable
     /// </remarks>
     private static string GenerateTraceId()
     {
-        var epoch = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var buffer = RandomNumberGenerator.GetBytes(96 / 8);
-#if NET9_0_OR_GREATER
-        var identifier = Convert.ToHexStringLower(buffer);
-#else
-#pragma warning disable CA1308
-        var identifier = Convert.ToHexString(buffer).ToLowerInvariant();
-#pragma warning restore CA1308
-#endif
+        const int IdentifierLength = 96 / 8;
 
-        return FormattableString.Invariant($"Root=1-{epoch:x8}-{identifier}");
+        var epoch = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        Span<byte> buffer = stackalloc byte[IdentifierLength];
+        RandomNumberGenerator.Fill(buffer);
+
+        Span<char> identifier = stackalloc char[IdentifierLength * 2];
+        Convert.TryToHexStringLower(buffer, identifier, out _);
+
+        return string.Create(CultureInfo.InvariantCulture, $"Root=1-{epoch:x8}-{identifier}");
     }
 
     /// <summary>
@@ -303,11 +324,55 @@ internal sealed class RuntimeHandler : IDisposable
     /// </returns>
     private static async Task<byte[]> ReadContentAsync(HttpContext httpContext, CancellationToken cancellationToken)
     {
-        using var stream = new MemoryStream();
+        var request = httpContext.Request;
 
-        await httpContext.Request.BodyReader.CopyToAsync(stream, cancellationToken).ConfigureAwait(false);
+        if (request.ContentLength is { } length && CanReadIntoArray(httpContext, length))
+        {
+            if (length is 0)
+            {
+                return [];
+            }
 
-        return stream.ToArray();
+            byte[] content = GC.AllocateUninitializedArray<byte>((int)length);
+
+            await request.Body.ReadExactlyAsync(content, cancellationToken).ConfigureAwait(false);
+
+            return content;
+        }
+
+        var reader = request.BodyReader;
+
+        while (true)
+        {
+            var result = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            var buffer = result.Buffer;
+
+            if (result.IsCompleted)
+            {
+                byte[] content = buffer.ToArray();
+                reader.AdvanceTo(buffer.End);
+
+                return content;
+            }
+
+            reader.AdvanceTo(buffer.Start, buffer.End);
+        }
+    }
+
+    /// <summary>
+    /// Returns whether a request body of the specified length can be read directly into an array.
+    /// </summary>
+    /// <param name="httpContext">The HTTP context.</param>
+    /// <param name="length">The length of the request body.</param>
+    /// <returns>
+    /// <see langword="true"/> if an array can be allocated for the request body; otherwise <see langword="false"/>.
+    /// </returns>
+    private static bool CanReadIntoArray(HttpContext httpContext, long length)
+    {
+        // The server only enforces any limit on the size of the request body when it
+        // is first read, so do not allocate an array for a request it is going to reject.
+        long limit = httpContext.Features.Get<IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize ?? Array.MaxLength;
+        return length <= Math.Min(limit, Array.MaxLength);
     }
 
     /// <summary>
@@ -325,10 +390,7 @@ internal sealed class RuntimeHandler : IDisposable
     /// <param name="awsRequestId">The AWS request Id to complete the response for.</param>
     /// <param name="content">The raw content associated with the request's response.</param>
     /// <param name="isSuccessful">Whether the response indicates the request was successfully handled.</param>
-    /// <returns>
-    /// A <see cref="Task"/> representing the asynchronous operation.
-    /// </returns>
-    private async Task CompleteRequestChannelAsync(
+    private void CompleteRequestChannel(
         string awsRequestId,
         byte[] content,
         bool isSuccessful)
@@ -338,18 +400,27 @@ internal sealed class RuntimeHandler : IDisposable
             throw new InvalidOperationException($"Failed to complete channel for AWS request Id {awsRequestId}.");
         }
 
-        context.DurationTimer!.Stop();
+        TimeSpan duration = Stopwatch.GetElapsedTime(context.StartTimestamp);
 
-        Logger?.LogInformation(
-            "Completed processing AWS request Id {AwsRequestId} for Lambda function with ARN {FunctionArn} in {FunctionDuration} milliseconds.",
-            awsRequestId,
-            _options.FunctionArn,
-            context.DurationTimer.ElapsedMilliseconds);
+        if (Logger.IsEnabled(LogLevel.Information))
+        {
+            Logger.LogInformation(
+                "Completed processing AWS request Id {AwsRequestId} for Lambda function with ARN {FunctionArn} in {FunctionDuration} milliseconds.",
+                awsRequestId,
+                _options.FunctionArn,
+                (long)duration.TotalMilliseconds);
+        }
 
         // Make the response available to read by the enqueuer. If we got as far as having
         // content to write (i.e. the handler completed), then always complete the channel.
-        var response = new LambdaTestResponse(content, isSuccessful, context.DurationTimer.Elapsed);
-        await context.Channel.Writer.WriteAsync(response, CancellationToken.None).ConfigureAwait(false);
+        // The channel is only ever written to once and has capacity for that item, so the
+        // write can only fail to complete synchronously if the channel was already completed.
+        var response = new LambdaTestResponse(content, isSuccessful, duration);
+
+        if (!context.Channel.Writer.TryWrite(response))
+        {
+            throw new ChannelClosedException();
+        }
 
         // Mark the channel as complete as there will be no more responses written
         context.Channel.Writer.Complete();
@@ -388,6 +459,6 @@ internal sealed class RuntimeHandler : IDisposable
 
         internal Channel<LambdaTestResponse> Channel { get; }
 
-        internal Stopwatch? DurationTimer { get; set; }
+        internal long StartTimestamp { get; set; }
     }
 }
