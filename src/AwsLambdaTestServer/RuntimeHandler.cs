@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Martin Costello, 2019. All rights reserved.
 // Licensed under the Apache 2.0 license. See the LICENSE file in the project root for full license information.
 
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Mime;
@@ -183,7 +184,7 @@ internal sealed class RuntimeHandler : IDisposable
         // Record the current time for the response to have the duration measured
         _responses[request.AwsRequestId].DurationTimer = Stopwatch.StartNew();
 
-        httpContext.Response.Headers["Lambda-Runtime-Deadline-Ms"] = deadline.ToString("F0", CultureInfo.InvariantCulture);
+        httpContext.Response.Headers["Lambda-Runtime-Deadline-Ms"] = deadline.ToString(CultureInfo.InvariantCulture);
 
         httpContext.Response.ContentType = MediaTypeNames.Application.Json;
         httpContext.Response.StatusCode = StatusCodes.Status200OK;
@@ -210,10 +211,10 @@ internal sealed class RuntimeHandler : IDisposable
             awsRequestId,
             ToString(content));
 
-        await CompleteRequestChannelAsync(
+        CompleteRequestChannel(
             awsRequestId!,
             content,
-            isSuccessful: true).ConfigureAwait(false);
+            isSuccessful: true);
 
         httpContext.Response.StatusCode = StatusCodes.Status204NoContent;
 
@@ -239,10 +240,10 @@ internal sealed class RuntimeHandler : IDisposable
             awsRequestId,
             ToString(content));
 
-        await CompleteRequestChannelAsync(
+        CompleteRequestChannel(
             awsRequestId!,
             content,
-            isSuccessful: false).ConfigureAwait(false);
+            isSuccessful: false);
 
         httpContext.Response.StatusCode = StatusCodes.Status204NoContent;
 
@@ -279,17 +280,17 @@ internal sealed class RuntimeHandler : IDisposable
     /// </remarks>
     private static string GenerateTraceId()
     {
-        var epoch = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var buffer = RandomNumberGenerator.GetBytes(96 / 8);
-#if NET9_0_OR_GREATER
-        var identifier = Convert.ToHexStringLower(buffer);
-#else
-#pragma warning disable CA1308
-        var identifier = Convert.ToHexString(buffer).ToLowerInvariant();
-#pragma warning restore CA1308
-#endif
+        const int IdentifierLength = 96 / 8;
 
-        return FormattableString.Invariant($"Root=1-{epoch:x8}-{identifier}");
+        var epoch = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        Span<byte> buffer = stackalloc byte[IdentifierLength];
+        RandomNumberGenerator.Fill(buffer);
+
+        Span<char> identifier = stackalloc char[IdentifierLength * 2];
+        Convert.TryToHexStringLower(buffer, identifier, out _);
+
+        return string.Create(CultureInfo.InvariantCulture, $"Root=1-{epoch:x8}-{identifier}");
     }
 
     /// <summary>
@@ -303,11 +304,39 @@ internal sealed class RuntimeHandler : IDisposable
     /// </returns>
     private static async Task<byte[]> ReadContentAsync(HttpContext httpContext, CancellationToken cancellationToken)
     {
-        using var stream = new MemoryStream();
+        var request = httpContext.Request;
 
-        await httpContext.Request.BodyReader.CopyToAsync(stream, cancellationToken).ConfigureAwait(false);
+        if (request.ContentLength is { } length && length <= Array.MaxLength)
+        {
+            if (length is 0)
+            {
+                return [];
+            }
 
-        return stream.ToArray();
+            byte[] content = GC.AllocateUninitializedArray<byte>((int)length);
+
+            await request.Body.ReadExactlyAsync(content, cancellationToken).ConfigureAwait(false);
+
+            return content;
+        }
+
+        var reader = request.BodyReader;
+
+        while (true)
+        {
+            var result = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            var buffer = result.Buffer;
+
+            if (result.IsCompleted)
+            {
+                byte[] content = buffer.ToArray();
+                reader.AdvanceTo(buffer.End);
+
+                return content;
+            }
+
+            reader.AdvanceTo(buffer.Start, buffer.End);
+        }
     }
 
     /// <summary>
@@ -325,10 +354,7 @@ internal sealed class RuntimeHandler : IDisposable
     /// <param name="awsRequestId">The AWS request Id to complete the response for.</param>
     /// <param name="content">The raw content associated with the request's response.</param>
     /// <param name="isSuccessful">Whether the response indicates the request was successfully handled.</param>
-    /// <returns>
-    /// A <see cref="Task"/> representing the asynchronous operation.
-    /// </returns>
-    private async Task CompleteRequestChannelAsync(
+    private void CompleteRequestChannel(
         string awsRequestId,
         byte[] content,
         bool isSuccessful)
@@ -348,8 +374,14 @@ internal sealed class RuntimeHandler : IDisposable
 
         // Make the response available to read by the enqueuer. If we got as far as having
         // content to write (i.e. the handler completed), then always complete the channel.
+        // The channel is only ever written to once and has capacity for that item, so the
+        // write can only fail to complete synchronously if the channel was already completed.
         var response = new LambdaTestResponse(content, isSuccessful, context.DurationTimer.Elapsed);
-        await context.Channel.Writer.WriteAsync(response, CancellationToken.None).ConfigureAwait(false);
+
+        if (!context.Channel.Writer.TryWrite(response))
+        {
+            throw new ChannelClosedException();
+        }
 
         // Mark the channel as complete as there will be no more responses written
         context.Channel.Writer.Complete();

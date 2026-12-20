@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace MartinCostello.Testing.AwsLambdaTestServer;
 
@@ -188,22 +189,18 @@ public class LambdaTestServer : IDisposable
 
         _handler = new RuntimeHandler(Options, _onStopped.Token)
         {
-            OnInvocationHandled = async (requestId, successful) =>
-            {
-                if (OnInvocationCompleted is { } callback)
-                {
-                    await callback(requestId, successful).ConfigureAwait(false);
-                }
-            },
+            OnInvocationHandled = (requestId, successful) =>
+                OnInvocationCompleted is { } callback ? callback(requestId, successful) : ValueTask.CompletedTask,
         };
 
         var builder = WebApplication.CreateSlimBuilder();
 
+        // Do not log to the console by default, which adds overhead to every request the
+        // Lambda runtime makes. Logging providers can still be added when configuring services.
+        builder.Logging.ClearProviders();
+
         ConfigureWebHost(builder.WebHost);
         ConfigureServices(builder.Services);
-
-        // Ensure the server will have environment variable configuration available
-        builder.Configuration.AddEnvironmentVariables();
 
         var app = builder.Build();
 
