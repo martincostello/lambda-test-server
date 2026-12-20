@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.Net;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -15,11 +16,14 @@ public class RuntimeApiTests
     {
         var cases = new TheoryData<int, bool, bool>();
 
-        foreach (int length in (int[])[0, 1, 4096, 100_000, 1024 * 1024])
+        int[] lengths = [0, 1, 4096, 100_000, 1024 * 1024];
+        bool[] values = [false, true];
+
+        foreach (int length in lengths)
         {
-            foreach (bool chunked in (bool[])[false, true])
+            foreach (bool chunked in values)
             {
-                foreach (bool http in (bool[])[false, true])
+                foreach (bool http in values)
                 {
                     cases.Add(length, chunked, http);
                 }
@@ -284,6 +288,42 @@ public class RuntimeApiTests
         // Assert
         actual.IsSuccessful.ShouldBeTrue();
         logs.EntriesFor("MartinCostello.Testing.AwsLambdaTestServer.RuntimeHandler").ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Response_Content_Is_Rejected_If_Too_Large(bool chunked)
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        using var server = new HttpLambdaTestServer(
+            (services) => services.Configure<KestrelServerOptions>((options) => options.Limits.MaxRequestBodySize = 1024));
+
+        await server.StartAsync(cancellationToken);
+
+        var context = await server.EnqueueAsync("{}");
+
+        using var client = server.CreateClient();
+
+        using (var next = await client.GetAsync("/2018-06-01/runtime/invocation/next", cancellationToken))
+        {
+            next.StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+
+        byte[] bytes = new byte[4096];
+        using HttpContent content = chunked ? new UnknownLengthContent(bytes) : new ByteArrayContent(bytes);
+
+        // Act
+        using var response = await client.PostAsync(
+            $"/2018-06-01/runtime/invocation/{context.Request.AwsRequestId}/response",
+            content,
+            cancellationToken);
+
+        // Assert
+        response.StatusCode.ShouldBe(HttpStatusCode.RequestEntityTooLarge);
+        context.Response.TryRead(out _).ShouldBeFalse();
     }
 
     private static async Task<LambdaTestResponse> InvokeAsync(LambdaTestServer server, HttpContent content, bool successful)

@@ -8,7 +8,9 @@ using System.Net.Mime;
 using System.Security.Cryptography;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MartinCostello.Testing.AwsLambdaTestServer;
 
@@ -72,7 +74,7 @@ internal sealed class RuntimeHandler : IDisposable
     /// <summary>
     /// Gets or sets the logger to use.
     /// </summary>
-    internal ILogger? Logger { get; set; }
+    internal ILogger Logger { get; set; } = NullLogger.Instance;
 
     /// <summary>
     /// Gets an optional delegate to invoke when an invocation has completed being handled.
@@ -127,7 +129,7 @@ internal sealed class RuntimeHandler : IDisposable
     /// </returns>
     internal async Task HandleNextAsync(HttpContext httpContext)
     {
-        if (Logger?.IsEnabled(LogLevel.Information) is true)
+        if (Logger.IsEnabled(LogLevel.Information))
         {
             Logger.LogInformation(
                 "Waiting for new request for Lambda function with ARN {FunctionArn}.",
@@ -146,7 +148,7 @@ internal sealed class RuntimeHandler : IDisposable
         }
         catch (Exception ex) when (ex is OperationCanceledException or ChannelClosedException)
         {
-            if (Logger?.IsEnabled(LogLevel.Information) is true)
+            if (Logger.IsEnabled(LogLevel.Information))
             {
                 Logger.LogInformation(
                     ex,
@@ -162,7 +164,7 @@ internal sealed class RuntimeHandler : IDisposable
         // Write the response for the Lambda runtime to pass to the function to invoke
         string traceId = GenerateTraceId();
 
-        if (Logger?.IsEnabled(LogLevel.Information) is true)
+        if (Logger.IsEnabled(LogLevel.Information))
         {
             Logger.LogInformation(
                 "Invoking Lambda function with ARN {FunctionArn} for request Id {AwsRequestId} and trace Id {AwsTraceId}.",
@@ -214,7 +216,7 @@ internal sealed class RuntimeHandler : IDisposable
 
         byte[] content = await ReadContentAsync(httpContext, httpContext.RequestAborted).ConfigureAwait(false);
 
-        if (Logger?.IsEnabled(LogLevel.Information) is true)
+        if (Logger.IsEnabled(LogLevel.Information))
         {
             Logger.LogInformation(
                 "Invoked Lambda function with ARN {FunctionArn} for request Id {AwsRequestId}: {ResponseContent}.",
@@ -246,7 +248,7 @@ internal sealed class RuntimeHandler : IDisposable
 
         byte[] content = await ReadContentAsync(httpContext, httpContext.RequestAborted).ConfigureAwait(false);
 
-        if (Logger?.IsEnabled(LogLevel.Error) is true)
+        if (Logger.IsEnabled(LogLevel.Error))
         {
             Logger.LogError(
                 "Error invoking Lambda function with ARN {FunctionArn} for request Id {AwsRequestId}: {ErrorContent}",
@@ -276,7 +278,7 @@ internal sealed class RuntimeHandler : IDisposable
     {
         byte[] content = await ReadContentAsync(httpContext, httpContext.RequestAborted).ConfigureAwait(false);
 
-        if (Logger?.IsEnabled(LogLevel.Error) is true)
+        if (Logger.IsEnabled(LogLevel.Error))
         {
             Logger.LogError(
                 "Error initializing Lambda function with ARN {FunctionArn}: {ErrorContent}",
@@ -324,7 +326,7 @@ internal sealed class RuntimeHandler : IDisposable
     {
         var request = httpContext.Request;
 
-        if (request.ContentLength is { } length && length <= Array.MaxLength)
+        if (request.ContentLength is { } length && CanReadIntoArray(httpContext, length))
         {
             if (length is 0)
             {
@@ -358,6 +360,22 @@ internal sealed class RuntimeHandler : IDisposable
     }
 
     /// <summary>
+    /// Returns whether a request body of the specified length can be read directly into an array.
+    /// </summary>
+    /// <param name="httpContext">The HTTP context.</param>
+    /// <param name="length">The length of the request body.</param>
+    /// <returns>
+    /// <see langword="true"/> if an array can be allocated for the request body; otherwise <see langword="false"/>.
+    /// </returns>
+    private static bool CanReadIntoArray(HttpContext httpContext, long length)
+    {
+        // The server only enforces any limit on the size of the request body when it
+        // is first read, so do not allocate an array for a request it is going to reject.
+        long limit = httpContext.Features.Get<IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize ?? Array.MaxLength;
+        return length <= Math.Min(limit, Array.MaxLength);
+    }
+
+    /// <summary>
     /// Converts the specified byte array to a string.
     /// </summary>
     /// <param name="content">The array to convert to a string.</param>
@@ -384,7 +402,7 @@ internal sealed class RuntimeHandler : IDisposable
 
         TimeSpan duration = Stopwatch.GetElapsedTime(context.StartTimestamp);
 
-        if (Logger?.IsEnabled(LogLevel.Information) is true)
+        if (Logger.IsEnabled(LogLevel.Information))
         {
             Logger.LogInformation(
                 "Completed processing AWS request Id {AwsRequestId} for Lambda function with ARN {FunctionArn} in {FunctionDuration} milliseconds.",
