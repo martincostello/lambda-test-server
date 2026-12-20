@@ -191,7 +191,7 @@ internal sealed class RuntimeHandler : IDisposable
         var deadline = DateTimeOffset.UtcNow.Add(_options.FunctionTimeout).ToUnixTimeMilliseconds();
 
         // Record the current time for the response to have the duration measured
-        _responses[request.AwsRequestId].DurationTimer = Stopwatch.StartNew();
+        _responses[request.AwsRequestId].StartTimestamp = Stopwatch.GetTimestamp();
 
         httpContext.Response.Headers["Lambda-Runtime-Deadline-Ms"] = deadline.ToString(CultureInfo.InvariantCulture);
 
@@ -382,7 +382,7 @@ internal sealed class RuntimeHandler : IDisposable
             throw new InvalidOperationException($"Failed to complete channel for AWS request Id {awsRequestId}.");
         }
 
-        context.DurationTimer!.Stop();
+        TimeSpan duration = Stopwatch.GetElapsedTime(context.StartTimestamp);
 
         if (Logger?.IsEnabled(LogLevel.Information) is true)
         {
@@ -390,14 +390,14 @@ internal sealed class RuntimeHandler : IDisposable
                 "Completed processing AWS request Id {AwsRequestId} for Lambda function with ARN {FunctionArn} in {FunctionDuration} milliseconds.",
                 awsRequestId,
                 _options.FunctionArn,
-                context.DurationTimer.ElapsedMilliseconds);
+                (long)duration.TotalMilliseconds);
         }
 
         // Make the response available to read by the enqueuer. If we got as far as having
         // content to write (i.e. the handler completed), then always complete the channel.
         // The channel is only ever written to once and has capacity for that item, so the
         // write can only fail to complete synchronously if the channel was already completed.
-        var response = new LambdaTestResponse(content, isSuccessful, context.DurationTimer.Elapsed);
+        var response = new LambdaTestResponse(content, isSuccessful, duration);
 
         if (!context.Channel.Writer.TryWrite(response))
         {
@@ -441,6 +441,6 @@ internal sealed class RuntimeHandler : IDisposable
 
         internal Channel<LambdaTestResponse> Channel { get; }
 
-        internal Stopwatch? DurationTimer { get; set; }
+        internal long StartTimestamp { get; set; }
     }
 }
